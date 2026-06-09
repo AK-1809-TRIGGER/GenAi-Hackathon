@@ -1,0 +1,6 @@
+.venv/
+__pycache__/
+*.pyc
+memory/memory_store.json
+memory/change_log.json
+.env
