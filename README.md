@@ -1,151 +1,116 @@
-# 🧠 Trust-Aware Memory Intelligence System
+# Trust-Aware Memory Intelligence
 
-> GenAI Hackathon Submission
+![Python](https://img.shields.io/badge/Python-3.10%2B-3776AB?logo=python&logoColor=white)
+![Streamlit](https://img.shields.io/badge/Streamlit-dashboard-FF4B4B?logo=streamlit&logoColor=white)
+![Tests](https://img.shields.io/badge/tests-unittest-2C8EBB)
+![Inference](https://img.shields.io/badge/inference-rule--based-27896D)
 
-A multi-agent pipeline that ingests noisy, conflicting claims and builds a trusted, explainable memory that evolves over time.
+> An offline, explainable memory-policy experiment from a GenAI hackathon. The pipeline replays structured observations from a fixture, scores supplied evidence, and records why it retained, corrected, rejected, or evicted a value.
 
----
+The challenge is not generating an answer; it is deciding which evidence a memory system should retain when claims arrive repeatedly or compete. The project makes its assumptions and decision history visible rather than hiding them in a model.
 
-## Problem
+## Run it
 
-Modern AI systems can answer questions — but can they decide **what to remember**?
-
-Given a stream of 49 real-world claims from sources with varying reliability (TechCrunch, RandomBlog, SEC Filing, FakeBlog), the system must:
-
-- Accept trustworthy facts
-- Update beliefs when better evidence arrives
-- Reject adversarial / low-trust inputs
-- Forget stale or overflowed entries
-- Explain *why* it believes any fact at any point in time
-
----
-
-## Solution — 4 Agent Pipeline
-
-```
-claims_1_1.jsonl (49 claims)
-        ↓
-Agent 1: Claim Extraction    → normalize wording, handle null timestamps
-        ↓
-Agent 2: Verification        → confidence score from source reliability + label
-        ↓
-Agent 3: Contradiction       → fuzzy match against memory, duplicate vs conflict
-        ↓
-Agent 4: Memory Curator      → ACCEPT / UPDATE / DOWNGRADE / REJECT / FORGET
-        ↓
-memory_store.json + change_log.json
-```
-
----
-
-## Edge Cases Handled
-
-| Edge Case | How handled |
-|-----------|-------------|
-| Duplicate wording ("$5M" vs "five million dollars") | Normalized + corroborated |
-| Adversarial low-trust source ($50M claim) | REJECTED (conf < threshold) |
-| Equal confidence conflict (Reuters vs Bloomberg) | No oscillation, confidence nudged down |
-| Missing timestamp (C031) | Flagged, confidence penalized ×0.85 |
-| Memory overflow (>30 entries) | Lowest confidence entry FORGOTTEN |
-| Stale data resurfacing | DOWNGRADED, not overwriting newer truth |
-
----
-
-## Project Structure
-
-```
-trust-memory-system/
-├── agents/
-│   ├── extraction_agent.py      # Agent 1
-│   ├── verification_agent.py    # Agent 2
-│   ├── contradiction_agent.py   # Agent 3
-│   └── curator_agent.py         # Agent 4
-├── data/
-│   ├── claims_1_1.jsonl         # Input dataset (given)
-│   └── schema_1_1.json          # Schema (given)
-├── memory/
-│   ├── memory_store.json        # Output — trusted facts
-│   └── change_log.json          # Output — decision history
-├── ui/
-│   └── app.py                   # Streamlit dashboard
-├── memory_system.py             # Main pipeline runner
-├── requirements.txt
-└── README.md
-```
-
----
-
-## Setup & Run
+Python 3.10+ is required. The four-stage engine and CLI have no third-party runtime dependencies. Use a local virtual environment if you also want the dashboard.
 
 ```bash
-# Install dependencies
-pip install -r requirements.txt
+git clone https://github.com/AK-1809-TRIGGER/GenAi-Hackathon.git
+cd GenAi-Hackathon
 
-# Run pipeline (processes all 49 claims)
+# Replay the included data and write the JSON artifacts
 python memory_system.py
 
-# Launch dashboard
-streamlit run ui/app.py
+# Optional UI
+python -m pip install -r requirements.txt
+python -m streamlit run ui/app.py
+
+# Regression tests; dashboard test runs if Streamlit is installed
+python -m unittest discover -s tests -v
 ```
 
----
+The dashboard opens without generated files: it replays the dataset in memory, has a prefix slider to inspect how decisions evolve, a capacity slider to exercise eviction, exact per-belief history, filterable decisions and JSON export. No API key or network call is needed at runtime.
 
-## Output
+## Architecture
 
-**memory_store.json** — 12 trusted entries, each with:
-- `confidence` score (0.0–1.0)
-- `status` (active / low_confidence / outdated / rejected)
-- `sources` list with provenance
-- `corroboration_count`
-- `first_seen` + `last_updated` timestamps
-
-**change_log.json** — 49 decision events, each explaining:
-- What action was taken (ACCEPTED / UPDATED / DOWNGRADED / REJECTED / FORGOTTEN)
-- Why the decision was made
-- Confidence delta
-
----
-
-## Explainability
-
-The system can answer at any time:
-
-> *"Why do I believe Startup A raised $8M in 2022?"*
-
-```
-Subject   : Startup A
-Predicate : raised funding of
-Object    : $8M in 2022
-Confidence: 1.0
-Status    : active
-Sources   : TechCrunch · Forbes · Reuters · Bloomberg
-History   :
-  C001 ACCEPTED  — Initial report from TechCrunch ($5M)
-  C004 UPDATED   — Forbes corrected amount to $8M (higher confidence)
-  C006 REJECTED  — RandomBlog $50M claim rejected (conf 0.12)
-  C007 ACCEPTED  — Bloomberg corroborated $8M (confidence boost)
+```mermaid
+flowchart LR
+    A[JSONL fixture] --> B[Validate + normalize]
+    B --> C[Score evidence]
+    C --> D[Match entity and value]
+    D --> E[Curate bounded memory]
+    E --> F[(Memory snapshot)]
+    E --> G[Decision history]
+    F --> H[Streamlit explorer]
+    G --> H
 ```
 
----
+| Stage | Implementation | Design |
+|---|---|---|
+| 1. Normalize | `agents/extraction_agent.py` | Standardize explicit monetary aliases and UTC timestamps while preserving the year; exclude annotation notes from runtime data. |
+| 2. Score | `agents/verification_agent.py` | Use a supplied source reliability number and penalties for non-verifiable, refuted, uncertain or missing-time evidence. |
+| 3. Match | `agents/contradiction_agent.py` | Match normalized subject/property, then exact normalized object; avoid string-similarity false positives on numbers. |
+| 4. Curate | `agents/curator_agent.py` | Decide whether to accept, corroborate, update, downgrade, reject or evict. |
+| Replay | `memory_system.py` | Validate IDs and fields, run the four modules against fresh memory, save outputs and summarize decisions. |
+| Explore | `ui/app.py` | Adjust replay prefix and capacity, trace exact claim histories, and export filtered log. |
 
-## Tech Stack
+### Confidence and memory policy
 
-- **Language**: Python 3
-- **Agents**: Custom rule-based + confidence scoring (no heavy framework needed)
-- **Storage**: JSON (memory_store.json, change_log.json)
-- **UI**: Streamlit — dark theme dashboard
-- **Optional LLM**: Anthropic Claude API for semantic contradiction detection
-- **No database required** for core pipeline
+The score is a heuristic, **not a probability that a statement is true**.
 
----
+```text
+score = supplied_source_reliability
+        × (0.50 if non-verifiable, otherwise 1)
+        × (0.60 if REFUTES, 0.40 if NOT ENOUGH INFO, otherwise 1)
+        × (0.85 if timestamp missing, otherwise 1)
+```
 
-## Key Design Decisions
+- A supported, non-null new value must score at least 0.35 to enter memory; it is *active* at confidence ≥0.60.
+- A matching supported value from a new source ID raises confidence by up to 20% of its individual score, capped at 1.0. Repeated source IDs do not inflate corroboration counts.
+- A stronger individually scored competing value may replace the old value, even when many observations have boosted the old aggregate confidence. A source can also revise its own value when its timestamp moves forward and score is no weaker.
+- Updates reset supporting source IDs for the new value. They do not imply historical sources endorsed the correction.
+- Similar-scoring weaker competitors reduce confidence by 0.05; lower-scoring competitors reduce it by 10% of their score. An exact score tie does not replace the value.
+- Refutations can downgrade existing beliefs at score ≥0.30, but never supply positive support; uncertain labels cannot establish beliefs.
+- Older or unknown-time observations cannot overwrite a known newer observation. Missing initial time is allowed and explicitly penalized.
+- Capacity is 30 by default. Overflow evicts the lowest-confidence entry with a deterministic key tie-break and records a separate FORGOTTEN event.
 
-**Why not LangChain/LangGraph?**
-The agent logic is deterministic and rule-based by design — adding a framework would add complexity without improving correctness or explainability.
+## Reproducible example
 
-**Why JSON storage?**
-Lightweight, human-readable, zero setup. The schema matches the provided `schema_1_1.json` exactly.
+Executed against the existing 49-claim fixture (not a holdout accuracy benchmark):
 
-**Why fuzzy matching?**
-"$5M" and "five million dollars" are the same fact — hard string equality would miss this. SequenceMatcher gives robust deduplication.
+| Observation | Result |
+|---|---:|
+| Claims replayed | 49 |
+| Decision events | 49 |
+| Retained entries at capacity 30 | 12 |
+| Accepted events | 19 |
+| Updated events | 3 |
+| Downgraded events | 4 |
+| Rejected events | 23 |
+
+The fixture did not reach capacity 30; the separate capacity regression test and dashboard slider exercise eviction.
+
+Examples verified in the replay:
+- Startup A: final stored value `$8M in 2022`, with supporting source IDs Bloomberg and TechCrunch. Earlier dollar amount and year are not conflated; superseded sources are removed from current provenance.
+- GreenTech Corp: retains founding year 2010 rather than treating 2010 and 2012 as duplicate wording.
+- Roman Atwood: later 15-million-subscriber observation replaces the earlier value.
+
+These demonstrate specific behaviors on supplied examples. They do **not** establish measured accuracy, independent fact verification, or generalization.
+
+## Output and tests
+
+```bash
+# Evaluate a smaller capacity or alternative data without editing the fixture:
+python memory_system.py --claims data/claims_1_1.jsonl --max-entries 3 --output-dir memory/demo
+```
+
+`memory/memory_store.json` records the current stored values, heuristic confidence, individual support scores, status, distinct source IDs and observation dates. `memory/change_log.json` records events with claim IDs, event timestamps (null when missing), exact entity/property keys, reasons and actual confidence deltas. These extend the supplied descriptive schema in `data/schema_1_1.json`; the input data and schema remain unchanged. Each output is replaced atomically; every run is rebuilt from the input, never accumulated from older results.
+
+Regression tests cover deterministic replay and repeated output, preserved year, source de-duplication, provenance reset, refutations, time ordering, capacity, annotation exclusion and validation. The optional Streamlit AppTest exercises the replay controls end to end.
+
+## Scope and limitations
+
+- The fixture supplies label, reliability, and structured subject/predicate/object; it is not live web data, and the system does not fact-check sources.
+- The four “agents” are ordinary deterministic Python functions. No LLM, embedding model, trained ML classifier, LangChain, or autonomous-agent framework is implemented. An LLM-assisted relation extractor could be a future experiment, not a current capability.
+- Exact matching trades recall for safety. Non-exclusive descriptions of one entity can be treated as competing values under the single-value policy; the system does not understand semantic entailment.
+- Confidence is not calibrated; separate source IDs are not guaranteed independent. The order of events matters. No multi-writer persistence, database, production deployment or external accuracy study is claimed.
+- The project originally came from a hackathon. This maintenance revision is AI-assisted; inspect and explain the actual code before presenting it in an interview.

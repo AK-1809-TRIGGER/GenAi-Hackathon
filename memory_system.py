@@ -1,360 +1,123 @@
+"""Replay structured claims through four deterministic stages."""
+
+import argparse
 import json
-import os
-from datetime import datetime, timezone
-from difflib import SequenceMatcher
-import re
+import math
+from collections import Counter
+from pathlib import Path
+from tempfile import NamedTemporaryFile
 
-CLAIMS_FILE = "data/claims_1_1.jsonl"
-MEMORY_FILE = "memory/memory_store.json"
-CHANGELOG_FILE = "memory/change_log.json"
+from agents.contradiction_agent import contradiction_detection_agent
+from agents.curator_agent import MAX_MEMORY_ENTRIES, memory_curator_agent
+from agents.extraction_agent import claim_extraction_agent, normalize_text, parse_timestamp
+from agents.verification_agent import verification_agent
 
-# Thresholds
-LOW_TRUST_THRESHOLD = 0.3
-CONFIDENCE_ACCEPT = 0.6
-CONFIDENCE_DOWNGRADE = 0.35
-SIMILARITY_THRESHOLD = 0.75
-MAX_MEMORY_ENTRIES = 30
+BASE = Path(__file__).resolve().parent
+CLAIMS_FILE = BASE / "data" / "claims_1_1.jsonl"
+MEMORY_DIR = BASE / "memory"
 
-# ─────────────────────────────────────────
-# UTILITIES
-# ─────────────────────────────────────────
-def now_iso():
-    return datetime.now(timezone.utc).isoformat()
+def validate_claim(raw):
+    required = ("id", "source_id", "subject", "predicate", "claim")
+    for key in required:
+        if not isinstance(raw.get(key), str) or not raw[key].strip():
+            raise ValueError(f"{key} must be a non-empty string")
+    if "|" in raw["subject"] or "|" in raw["predicate"]:
+        raise ValueError("subject and predicate cannot contain the key separator '|'")
+    score = raw.get("source_reliability")
+    if (isinstance(score, bool) or not isinstance(score, (float, int))
+            or not math.isfinite(score) or not 0 <= score <= 1):
+        raise ValueError("source_reliability must be a finite number in [0, 1]")
+    if raw.get("verifiable") not in {"VERIFIABLE", "NOT VERIFIABLE"}:
+        raise ValueError("unknown verifiable value")
+    if raw.get("label") not in {"SUPPORTS", "REFUTES", "NOT ENOUGH INFO"}:
+        raise ValueError("unknown label")
+    if raw.get("object") is not None and not isinstance(raw["object"], str):
+        raise ValueError("object must be a string or null")
+    timestamp = raw.get("timestamp")
+    if timestamp is not None and not isinstance(timestamp, str):
+        raise ValueError("timestamp must be a string or null")
+    parse_timestamp(timestamp)
 
-def similarity(a: str, b: str) -> float:
-    return SequenceMatcher(None, a.lower().strip(), b.lower().strip()).ratio()
+def load_claims(path=CLAIMS_FILE):
+    """Read and validate the complete input before replay; fail with line context."""
+    claims, seen = [], set()
+    with Path(path).open(encoding="utf-8") as handle:
+        for line_number, line in enumerate(handle, 1):
+            if not line.strip():
+                continue
+            try:
+                claim = json.loads(line)
+                if not isinstance(claim, dict):
+                    raise ValueError("claim must be a JSON object")
+                validate_claim(claim)
+                if claim["id"] in seen:
+                    raise ValueError(f"duplicate claim ID: {claim['id']}")
+                seen.add(claim["id"])
+            except (ValueError, TypeError) as exc:
+                raise ValueError(f"{path}:{line_number}: {exc}") from exc
+            claims.append(claim)
+    return claims
 
-def extract_money(text):
-    match = re.search(r"\$(\d+)M", text.upper())
-    return match.group(1) if match else None
-
-def load_json(path, default):
-    try:
-        with open(path) as f:
-            return json.load(f)
-    except FileNotFoundError:
-        return default
-
-def save_json(path, data):
-    os.makedirs(os.path.dirname(path), exist_ok=True)
-    with open(path, "w") as f:
-        json.dump(data, f, indent=2)
-
-
-# ─────────────────────────────────────────
-# AGENT 1: CLAIM EXTRACTION AGENT
-# ─────────────────────────────────────────
-def claim_extraction_agent(raw: dict) -> dict:
-    claim = dict(raw)
-
-    # Handle missing timestamp
-    if not claim.get("timestamp"):
-        claim["timestamp"] = "UNKNOWN"
-        claim["_missing_timestamp"] = True
-    else:
-        claim["_missing_timestamp"] = False
-
-    # Simple numeric normalization
-    obj = (claim.get("object") or "").lower()
-    normalize_map = {
-        "five million dollars": "$5M",
-        "five million": "$5M",
-        "eight million dollars": "$8M",
-        "eight million": "$8M",
-        "fifty million dollars": "$50M",
-    }
-    for phrase, norm in normalize_map.items():
-        if phrase in obj:
-            claim["object"] = norm + " " + obj.split("in")[-1].strip() if "in" in obj else norm
-            break
-
-    return claim
-
-
-# ─────────────────────────────────────────
-# AGENT 2: VERIFICATION AGENT
-# ─────────────────────────────────────────
-def verification_agent(claim: dict) -> float:
-    reliability = float(claim.get("source_reliability", 0.5))
-    verifiable = claim.get("verifiable", "NOT VERIFIABLE")
-    label = claim.get("label", "NOT ENOUGH INFO")
-
-    confidence = reliability
-
-    if verifiable == "NOT VERIFIABLE":
-        confidence *= 0.5
-
-    if label == "REFUTES":
-        confidence *= 0.6
-    elif label == "NOT ENOUGH INFO":
-        confidence *= 0.4
-
-    if claim.get("_missing_timestamp"):
-        confidence *= 0.85
-
-    return round(min(max(confidence, 0.0), 1.0), 3)
-
-
-# ─────────────────────────────────────────
-# AGENT 3: CONTRADICTION DETECTION AGENT
-# ─────────────────────────────────────────
-def contradiction_detection_agent(claim: dict, memory: dict) -> dict:
-    subj = claim["subject"].lower()
-    pred = claim["predicate"].lower()
-    obj = (claim.get("object") or "").lower()
-
-    result = {
-        "existing_key": None,
-        "is_contradiction": False,
-        "is_duplicate": False,
-        "existing_entry": None
-    }
-
-    for key, entry in memory.items():
-        key_subj = entry["subject"].lower()
-        key_pred = entry["predicate"].lower()
-        key_obj = (entry.get("object") or "").lower()
-
-        if similarity(key_subj, subj) > 0.9 and similarity(key_pred, pred) > 0.85:
-            result["existing_key"] = key
-            result["existing_entry"] = entry
-
-            existing_money = extract_money(key_obj)
-            new_money = extract_money(obj)
-
-            if existing_money and new_money:
-                if existing_money == new_money:
-                    result["is_duplicate"] = True
-                else:
-                    result["is_contradiction"] = True
-            elif similarity(key_obj, obj) >= SIMILARITY_THRESHOLD:
-                result["is_duplicate"] = True
-            else:
-                result["is_contradiction"] = True
-
-            break
-
-    return result
-
-
-# ─────────────────────────────────────────
-# AGENT 4: MEMORY CURATOR AGENT
-# ─────────────────────────────────────────
-def memory_curator_agent(claim: dict, confidence: float, contradiction_info: dict, memory: dict, changelog: list):
-    claim_id = claim["id"]
-    subj = claim["subject"]
-    pred = claim["predicate"]
-    obj = claim.get("object") or ""
-    source = claim["source_id"]
-    ts = claim["timestamp"]
-    label = claim.get("label", "NOT ENOUGH INFO")
-
-    mem_key = f"{subj}|{pred}"
-    existing = contradiction_info["existing_entry"]
-
-    def log(action, reason, old_val=None, new_val=None, conf_delta=0.0):
-        changelog.append({
-            "claim_id": claim_id,
-            "timestamp": now_iso(),
-            "action": action,
-            "reason": reason,
-            "old_value": old_val,
-            "new_value": new_val,
-            "confidence_delta": round(conf_delta, 3)
-        })
-
-    # ── REJECT: extremely low trust ──
-    if confidence < 0.1:
-        log("REJECTED", f"Extremely low confidence ({confidence}). Source '{source}' is untrusted.")
-        return
-
-    # ── REJECT: low trust REFUTES high-confidence memory ──
-    if existing and label == "REFUTES" and confidence < LOW_TRUST_THRESHOLD:
-        existing_conf = existing["confidence"]
-        if existing_conf > 0.6:
-            log("REJECTED", f"Low-trust source '{source}' ({confidence}) tried to refute established fact (conf {existing_conf}).")
-            return
-
-    # ── CASE 1: No existing memory → NEW ENTRY ──
-    if not existing:
-        if confidence >= CONFIDENCE_ACCEPT:
-            status = "active"
-            action = "ACCEPTED"
-            reason = f"New fact accepted from '{source}' with confidence {confidence}."
-        elif confidence >= CONFIDENCE_DOWNGRADE:
-            status = "low_confidence"
-            action = "ACCEPTED"
-            reason = f"Accepted with low confidence from '{source}' ({confidence}). Flagged."
-        else:
-            status = "rejected"
-            action = "REJECTED"
-            reason = f"Confidence too low ({confidence}) to store. Source '{source}' not reliable."
-            log(action, reason, new_val=obj, conf_delta=confidence)
-            return
-
-        memory[mem_key] = {
-            "subject": subj,
-            "predicate": pred,
-            "object": obj,
-            "source_reliability": float(claim.get("source_reliability", 0)),
-            "confidence": confidence,
-            "status": status,
-            "sources": [source],
-            "first_seen": ts,
-            "last_updated": ts,
-            "corroboration_count": 1
-        }
-        log(action, reason, new_val=obj, conf_delta=confidence)
-
-        # Check overflow AFTER adding
-        _check_overflow(memory, changelog)
-        return
-
-    # ── CASE 2: Duplicate (same object) → CORROBORATE ──
-    if contradiction_info["is_duplicate"]:
-        old_conf = existing["confidence"]
-        boost = confidence * 0.2
-        # BUG FIX: Cap at 1.0 but don't let corroboration inflate beyond reasonable
-        new_conf = round(min(old_conf + boost, 1.0), 3)
-        existing["confidence"] = new_conf
-        existing["corroboration_count"] += 1
-        if source not in existing["sources"]:
-            existing["sources"].append(source)
-        existing["last_updated"] = ts
-        if existing["status"] in ("low_confidence", "outdated"):
-            existing["status"] = "active"
-
-        log("ACCEPTED", f"Corroborated by '{source}'. Confidence {old_conf}→{new_conf}.",
-            old_val=existing["object"], new_val=existing["object"], conf_delta=boost)
-        return
-
-    # ── CASE 3: Contradiction ──
-    if contradiction_info["is_contradiction"]:
-        old_conf = existing["confidence"]
-        old_obj = existing["object"]
-
-        # Equal confidence conflict → keep existing, reduce slightly
-        if abs(confidence - old_conf) < 0.05:
-            new_conf = round(max(old_conf - 0.05, 0.0), 3)
-            existing["confidence"] = new_conf
-            existing["status"] = "low_confidence"
-            log("DOWNGRADED", f"Equal-confidence conflict with '{source}' ({obj}) vs existing ({old_obj}). Keeping existing.",
-                old_val=old_obj, new_val=old_obj, conf_delta=-0.05)
-            return
-
-        new_reliability = float(claim.get("source_reliability", 0))
-        old_reliability = existing.get("source_reliability", 0)
-
-        # BUG FIX: Use ONLY confidence comparison, not reliability (avoids double-condition)
-        if confidence > old_conf:
-            existing["source_reliability"] = new_reliability
-            existing["object"] = obj
-            existing["confidence"] = confidence
-            existing["status"] = "active"
-            if source not in existing["sources"]:
-                existing["sources"].append(source)
-            existing["last_updated"] = ts
-            log("UPDATED", f"Higher confidence source '{source}' ({confidence}) updated value from '{old_obj}' to '{obj}'.",
-                old_val=old_obj, new_val=obj, conf_delta=round(confidence - old_conf, 3))
-
-        else:
-            # Lower confidence contradicting claim → nudge down existing
-            nudge = confidence * 0.1
-            new_conf = round(max(old_conf - nudge, 0.0), 3)
-            existing["confidence"] = new_conf
-            if existing["confidence"] < CONFIDENCE_DOWNGRADE:
-                existing["status"] = "low_confidence"
-            log("DOWNGRADED", f"Lower-confidence source '{source}' ({confidence}) challenged belief. Conf nudged {old_conf}→{new_conf}.",
-                old_val=old_obj, new_val=old_obj, conf_delta=round(new_conf - old_conf, 3))
-
-
-def _check_overflow(memory: dict, changelog: list):
-    """BUG FIX: was checking AFTER mutation, now called at right time."""
-    if len(memory) > MAX_MEMORY_ENTRIES:
-        evict_key = min(memory, key=lambda k: memory[k]["confidence"])
-        evicted = memory.pop(evict_key)
-        changelog.append({
-            "claim_id": "SYSTEM",
-            "timestamp": now_iso(),
-            "action": "FORGOTTEN",
-            "reason": f"Memory overflow. Evicted '{evict_key}' (conf={evicted['confidence']}).",
-            "old_value": evicted["object"],
-            "new_value": None,
-            "confidence_delta": 0.0
-        })
-
-
-# ─────────────────────────────────────────
-# MAIN PIPELINE
-# ─────────────────────────────────────────
-def run_pipeline():
-    # BUG FIX: always start fresh (don't accumulate across runs)
-    memory = load_json(MEMORY_FILE, {})
-    changelog = load_json(CHANGELOG_FILE, [])
-
-    print("=" * 60)
-    print("  Trust-Aware Memory Intelligence System")
-    print("=" * 60)
-
-    with open(CLAIMS_FILE) as f:
-        claims_raw = [json.loads(line) for line in f if line.strip()]
-
-    for raw in claims_raw:
+def replay_claims(raw_claims, *, max_entries=MAX_MEMORY_ENTRIES):
+    """Pure replay; nothing is loaded from an earlier run or written to disk."""
+    if not isinstance(max_entries, int) or isinstance(max_entries, bool) or max_entries < 1:
+        raise ValueError("max_entries must be a positive integer")
+    memory, changelog, seen = {}, [], set()
+    for raw in raw_claims:
+        validate_claim(raw)
+        if raw["id"] in seen:
+            raise ValueError(f"duplicate claim ID: {raw['id']}")
+        seen.add(raw["id"])
         claim = claim_extraction_agent(raw)
         confidence = verification_agent(claim)
-        contradiction_info = contradiction_detection_agent(claim, memory)
-        memory_curator_agent(claim, confidence, contradiction_info, memory, changelog)
-
-        action = changelog[-1]['action'] if changelog else '?'
-        print(f"  [{claim['id']}] {claim['subject']} | {claim['predicate']} → conf={confidence:.2f} | {action}")
-
-    # Final pass: downgrade stale entries
-    for key, entry in memory.items():
-        if entry["confidence"] < CONFIDENCE_DOWNGRADE and entry["status"] == "active":
-            entry["status"] = "low_confidence"
-
-    save_json(MEMORY_FILE, memory)
-    save_json(CHANGELOG_FILE, changelog)
-
-    print("\n✅ Done!")
-    print(f"   Memory entries : {len(memory)}")
-    print(f"   Change log     : {len(changelog)} events")
-    print(f"   Files saved    : {MEMORY_FILE}, {CHANGELOG_FILE}")
+        relation = contradiction_detection_agent(claim, memory)
+        memory_curator_agent(claim, confidence, relation, memory, changelog,
+                             max_entries=max_entries)
     return memory, changelog
 
+def save_json(path, value):
+    """Replace each JSON output atomically; replay output is disposable."""
+    path = Path(path)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with NamedTemporaryFile(mode="w", encoding="utf-8", dir=path.parent,
+                            prefix=path.name + ".", delete=False) as handle:
+        temp = Path(handle.name)
+        json.dump(value, handle, indent=2, ensure_ascii=False, allow_nan=False)
+        handle.write("\n")
+    temp.replace(path)
 
-# ─────────────────────────────────────────
-# EXPLAINABILITY
-# ─────────────────────────────────────────
-def explain(subject: str, predicate: str, memory: dict, changelog: list):
-    key = f"{subject}|{predicate}"
-    entry = memory.get(key)
-    if not entry:
-        print(f"No memory found for: {subject} | {predicate}")
-        return
+def summarize(raw_claims, memory, changelog):
+    return {
+        "claims_processed": len(raw_claims),
+        "memory_entries": len(memory),
+        "decision_events": len(changelog),
+        "actions": dict(sorted(Counter(e["action"] for e in changelog).items())),
+        "status_counts": dict(sorted(Counter(e["status"] for e in memory.values()).items())),
+    }
 
-    print(f"\n📖 BELIEF EXPLANATION")
-    print(f"  Subject   : {entry['subject']}")
-    print(f"  Predicate : {entry['predicate']}")
-    print(f"  Object    : {entry['object']}")
-    print(f"  Confidence: {entry['confidence']}")
-    print(f"  Status    : {entry['status']}")
-    print(f"  Sources   : {entry['sources']}")
-    print(f"  First seen: {entry['first_seen']}")
-    print(f"  Last upd  : {entry['last_updated']}")
-    print(f"  Corroboration count: {entry['corroboration_count']}")
+def run_pipeline(claims_file=CLAIMS_FILE, output_dir=MEMORY_DIR, *,
+                 max_entries=MAX_MEMORY_ENTRIES):
+    raw = load_claims(claims_file)
+    memory, history = replay_claims(raw, max_entries=max_entries)
+    out = Path(output_dir)
+    save_json(out / "memory_store.json", memory)
+    save_json(out / "change_log.json", history)
+    print(json.dumps(summarize(raw, memory, history), indent=2))
+    print(f"Outputs: {out.resolve()}")
+    return memory, history
 
-    subject_logs = [e for e in changelog if any(
-        subject.lower() in str(v).lower() for v in e.values()
-    )]
-    if subject_logs:
-        print(f"\n  📜 History ({len(subject_logs)} events):")
-        for log in subject_logs:
-            print(f"    [{log['claim_id']}] {log['action']} — {log['reason']}")
+def belief_history(subject, predicate, history):
+    target = (normalize_text(subject), normalize_text(predicate))
+    return [event for event in history
+            if (normalize_text(event["subject"]), normalize_text(event["predicate"])) == target]
 
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--claims", type=Path, default=CLAIMS_FILE)
+    parser.add_argument("--output-dir", type=Path, default=MEMORY_DIR)
+    parser.add_argument("--max-entries", type=int, default=MAX_MEMORY_ENTRIES)
+    args = parser.parse_args()
+    run_pipeline(args.claims, args.output_dir, max_entries=args.max_entries)
 
 if __name__ == "__main__":
-    memory, changelog = run_pipeline()
-    print()
-    explain("Startup A", "raised funding of", memory, changelog)
-    explain("GreenTech Corp", "was founded in", memory, changelog)
+    main()

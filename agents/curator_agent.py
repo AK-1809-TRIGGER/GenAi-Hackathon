@@ -1,160 +1,142 @@
-"""
-Agent 4: Memory Curator Agent
-Core decision engine — decides what to do with each claim.
-Actions: ACCEPT / UPDATE / DOWNGRADE / REJECT / FORGET / MERGE
-"""
+"""Deterministic bounded-memory policy; scores are heuristics, not probabilities."""
 
-from datetime import datetime, timezone
+from .extraction_agent import parse_timestamp
 
-CONFIDENCE_ACCEPT     = 0.6    # minimum confidence to store as active
-CONFIDENCE_DOWNGRADE  = 0.35   # below this → low_confidence status
-LOW_TRUST_THRESHOLD   = 0.3    # source_reliability below this → suspect
-MAX_MEMORY_ENTRIES    = 30     # memory overflow limit
+CONFIDENCE_ACCEPT = 0.60
+CONFIDENCE_DOWNGRADE = 0.35
+LOW_TRUST_THRESHOLD = 0.30
+MAX_MEMORY_ENTRIES = 30
+TIE_MARGIN = 0.05
 
+def _status(confidence):
+    return "active" if confidence >= CONFIDENCE_ACCEPT else "low_confidence"
 
-def _now():
-    return datetime.now(timezone.utc).isoformat()
+def _is_older(new, old):
+    new_time, old_time = parse_timestamp(new), parse_timestamp(old)
+    return old_time is not None and (new_time is None or new_time < old_time)
 
+def memory_curator_agent(claim, confidence, contradiction_info, memory, changelog,
+                         *, max_entries=MAX_MEMORY_ENTRIES):
+    source = claim["source_id"]
+    timestamp = claim["timestamp"]
+    obj = claim.get("object")
+    subject, predicate = claim["subject"], claim["predicate"]
+    key = contradiction_info["existing_key"] or f"{subject}|{predicate}"
+    entry = contradiction_info["existing_entry"]
 
-def _log(changelog, claim_id, action, reason, old_val=None, new_val=None, conf_delta=0.0):
-    changelog.append({
-        "claim_id"        : claim_id,
-        "timestamp"       : _now(),
-        "action"          : action,
-        "reason"          : reason,
-        "old_value"       : old_val,
-        "new_value"       : new_val,
-        "confidence_delta": round(conf_delta, 3),
-    })
+    def log(action, reason, old=None, new=None, delta=0, memory_key=key):
+        related = memory.get(memory_key, {})
+        changelog.append({
+            "claim_id": claim["id"],
+            "timestamp": timestamp,  # event time, not wall clock; null is unknown
+            "action": action,
+            "reason": reason,
+            "old_value": old,
+            "new_value": new,
+            "confidence_delta": round(delta, 3),
+            "memory_key": memory_key,
+            "subject": related.get("subject", subject),
+            "predicate": related.get("predicate", predicate),
+            "source_id": source,
+            "claim_score": confidence,
+        })
 
+    def downgrade(reason, amount):
+        previous = entry["confidence"]
+        entry["confidence"] = round(max(0, previous - amount), 3)
+        entry["status"] = _status(entry["confidence"])
+        log("DOWNGRADED", reason, entry["object"], entry["object"],
+            entry["confidence"] - previous)
 
-def memory_curator_agent(
-    claim             : dict,
-    confidence        : float,
-    contradiction_info: dict,
-    memory            : dict,
-    changelog         : list,
-):
-    """
-    Modifies memory and changelog in place.
-    """
-    claim_id = claim["id"]
-    subj     = claim["subject"]
-    pred     = claim["predicate"]
-    obj      = claim.get("object")
-    source   = claim["source_id"]
-    ts       = claim["timestamp"]
-    label    = claim.get("label", "NOT ENOUGH INFO")
-
-    mem_key  = f"{subj}|{pred}"
-    existing = contradiction_info["existing_entry"]
-
-    # ── REJECT: extremely low confidence ──
-    if confidence < 0.1:
-        _log(changelog, claim_id, "REJECTED",
-             f"Extremely low confidence ({confidence}). Source '{source}' is untrusted.")
-        return
-
-    # ── REJECT: low-trust source trying to refute a high-confidence fact ──
-    if existing and label == "REFUTES" and confidence < LOW_TRUST_THRESHOLD:
-        if existing["confidence"] > 0.6:
-            _log(changelog, claim_id, "REJECTED",
-                 f"Low-trust source '{source}' (conf {confidence}) tried to refute "
-                 f"well-established fact (conf {existing['confidence']}).")
-            return
-
-    # ── CASE 1: No existing memory entry → new fact ──
-    if not existing:
-        if confidence >= CONFIDENCE_ACCEPT:
-            status = "active"
-        elif confidence >= CONFIDENCE_DOWNGRADE:
-            status = "low_confidence"
-        else:
-            _log(changelog, claim_id, "REJECTED",
-                 f"Confidence too low ({confidence}) to store. Source '{source}' not reliable enough.",
-                 new_val=obj, conf_delta=confidence)
-            return
-
-        memory[mem_key] = {
-            "subject"            : subj,
-            "predicate"          : pred,
-            "object"             : obj,
-            "confidence"         : confidence,
-            "status"             : status,
-            "sources"            : [source],
-            "first_seen"         : ts,
-            "last_updated"       : ts,
+    def install(previous=None):
+        # Track provenance for the currently stored value, not superseded ones.
+        memory[key] = {
+            "subject": entry["subject"] if entry else subject,
+            "predicate": entry["predicate"] if entry else predicate,
+            "object": obj,
+            "source_reliability": claim["source_reliability"],
+            "support_score": confidence,  # strongest individual supporting score
+            "confidence": confidence,
+            "status": _status(confidence),
+            "sources": [source],
+            "first_seen": (entry["first_seen"] if entry else timestamp),
+            "last_updated": timestamp,
             "corroboration_count": 1,
         }
-        _log(changelog, claim_id, "ACCEPTED",
-             f"New fact accepted from '{source}' with confidence {confidence}.",
-             new_val=obj, conf_delta=confidence)
+        log("UPDATED" if entry else "ACCEPTED",
+            "Replaced competing value with stronger/fresher evidence." if entry
+            else "New supported value stored.", previous, obj,
+            confidence - (entry["confidence"] if entry else 0))
 
-    # ── CASE 2: Duplicate (same object) → corroborate ──
-    elif contradiction_info["is_duplicate"]:
-        old_conf = existing["confidence"]
-        boost    = round(confidence * 0.2, 3)
-        new_conf = round(min(old_conf + boost, 1.0), 3)
+    if confidence < 0.10 or obj is None:
+        log("REJECTED", "Insufficient confidence or missing asserted value.")
+        return
 
-        existing["confidence"]          = new_conf
-        existing["corroboration_count"] += 1
-        existing["last_updated"]         = ts
-        if source not in existing["sources"]:
-            existing["sources"].append(source)
-        if existing["status"] in ("low_confidence", "outdated"):
-            existing["status"] = "active"
+    if entry and _is_older(timestamp, entry["last_updated"]):
+        log("REJECTED", "Missing/older event time cannot change a newer belief.",
+            entry["object"], entry["object"])
+        return
 
-        _log(changelog, claim_id, "ACCEPTED",
-             f"Corroborated by '{source}'. Confidence boosted {old_conf}→{new_conf}.",
-             old_val=existing["object"], new_val=existing["object"], conf_delta=boost)
+    label = claim["label"]
+    if label == "NOT ENOUGH INFO":
+        log("REJECTED", "Uncertain evidence cannot establish or corroborate a value.")
+        return
 
-    # ── CASE 3: Contradiction ──
-    elif contradiction_info["is_contradiction"]:
-        old_conf = existing["confidence"]
-        old_obj  = existing["object"]
-
-        # Equal-confidence conflict → don't oscillate
-        if abs(confidence - old_conf) < 0.05:
-            penalty = 0.05
-            existing["confidence"] = round(max(old_conf - penalty, 0.0), 3)
-            existing["status"]     = "low_confidence"
-            _log(changelog, claim_id, "DOWNGRADED",
-                 f"Equal-confidence conflict: '{source}' says '{obj}', "
-                 f"existing says '{old_obj}'. Keeping existing, reducing confidence.",
-                 old_val=old_obj, new_val=old_obj, conf_delta=-penalty)
-
-        # New claim wins → UPDATE
-        elif confidence > old_conf:
-            existing["object"]       = obj
-            existing["confidence"]   = confidence
-            existing["status"]       = "active"
-            existing["last_updated"] = ts
-            if source not in existing["sources"]:
-                existing["sources"].append(source)
-            _log(changelog, claim_id, "UPDATED",
-                 f"Higher-confidence source '{source}' ({confidence}) updated value "
-                 f"from '{old_obj}' to '{obj}'.",
-                 old_val=old_obj, new_val=obj,
-                 conf_delta=round(confidence - old_conf, 3))
-
-        # Existing wins → DOWNGRADE slightly
+    if label == "REFUTES":
+        if entry and confidence >= LOW_TRUST_THRESHOLD:
+            downgrade("Refutation challenges the belief; it cannot support another value.",
+                      confidence * 0.10)
         else:
-            penalty    = round(confidence * 0.1, 3)
-            new_conf   = round(max(old_conf - penalty, 0.0), 3)
-            existing["confidence"] = new_conf
-            if new_conf < CONFIDENCE_DOWNGRADE:
-                existing["status"] = "low_confidence"
-            _log(changelog, claim_id, "DOWNGRADED",
-                 f"Lower-confidence contradicting source '{source}' ({confidence}) "
-                 f"challenged existing belief. Confidence nudged down.",
-                 old_val=old_obj, new_val=old_obj,
-                 conf_delta=round(new_conf - old_conf, 3))
+            log("REJECTED", "Refutation lacks sufficient evidence or a matching belief.")
+        return
 
-    # ── MEMORY OVERFLOW: forget weakest entry ──
-    if len(memory) > MAX_MEMORY_ENTRIES:
-        evict_key    = min(memory, key=lambda k: memory[k]["confidence"])
-        evicted      = memory.pop(evict_key)
-        _log(changelog, claim_id, "FORGOTTEN",
-             f"Memory overflow ({len(memory)+1} entries). "
-             f"Evicted '{evict_key}' (conf={evicted['confidence']}).",
-             old_val=evicted["object"])
+    if entry is None:
+        if confidence < CONFIDENCE_DOWNGRADE:
+            log("REJECTED", "Score below storage threshold.")
+            return
+        install()
+        if len(memory) > max_entries:
+            evict_key = min(memory, key=lambda k: (memory[k]["confidence"], k))
+            victim = memory[evict_key]
+            log("FORGOTTEN", f"Capacity {max_entries} exceeded; lowest-confidence value evicted.",
+                victim["object"], None, -victim["confidence"], memory_key=evict_key)
+            memory.pop(evict_key)
+        return
+
+    old_conf = entry["confidence"]
+
+    if contradiction_info["is_duplicate"]:
+        if source not in entry["sources"] and confidence >= CONFIDENCE_DOWNGRADE:
+            entry["sources"].append(source)
+            entry["corroboration_count"] = len(entry["sources"])
+            entry["confidence"] = round(min(1.0, max(old_conf, confidence)
+                                            + confidence * 0.20), 3)
+            reason = "Different source ID supports the same normalized value."
+        elif source in entry["sources"]:
+            # Repeated observations do not count as distinct-source corroboration.
+            entry["confidence"] = max(old_conf, confidence)
+            reason = "Repeated source ID: no additional corroboration credit."
+        else:
+            log("REJECTED", "Matching wording from a source below storage threshold.")
+            return
+        entry["support_score"] = max(entry["support_score"], confidence)
+        entry["source_reliability"] = max(entry["source_reliability"],
+                                          claim["source_reliability"])
+        entry["status"] = _status(entry["confidence"])
+        entry["last_updated"] = timestamp
+        log("ACCEPTED", reason, entry["object"], entry["object"],
+            entry["confidence"] - old_conf)
+        return
+
+    # Aggregate confidence from duplicates must not prevent legitimate corrections.
+    # A source may revise its own observation when its event is strictly newer.
+    strength = entry["support_score"]
+    new_time, old_time = parse_timestamp(timestamp), parse_timestamp(entry["last_updated"])
+    revises_own = (source in entry["sources"] and confidence >= strength
+                   and new_time is not None and old_time is not None and new_time > old_time)
+    if confidence >= CONFIDENCE_DOWNGRADE and (confidence > strength or revises_own):
+        install(entry["object"])
+    elif abs(confidence - strength) < TIE_MARGIN:
+        downgrade("Similarly scored competing value; existing value retained.", 0.05)
+    else:
+        downgrade("Weaker competing evidence; existing value retained.", confidence * 0.10)
