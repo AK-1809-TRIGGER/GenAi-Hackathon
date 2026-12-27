@@ -7,3 +7,6 @@ memory/change_log.json
 # Generated replay artifacts and test/runtime caches
 memory/
 .pytest_cache/
+
+# Local deployment render outputs (never commit account identifiers).
+/deploy/ecs-task.rendered.json

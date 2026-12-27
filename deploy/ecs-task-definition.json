@@ -1,0 +1,35 @@
+{
+  "family": "trust-memory-demo",
+  "networkMode": "awsvpc",
+  "requiresCompatibilities": ["FARGATE"],
+  "cpu": "512",
+  "memory": "1024",
+  "executionRoleArn": "REPLACE_EXECUTION_ROLE_ARN",
+  "runtimePlatform": {"cpuArchitecture": "X86_64", "operatingSystemFamily": "LINUX"},
+  "containerDefinitions": [
+    {
+      "name": "dashboard",
+      "image": "REPLACE_ECR_IMAGE_URI",
+      "essential": true,
+      "user": "10001:10001",
+      "portMappings": [{"name": "http", "containerPort": 8080, "protocol": "tcp"}],
+      "environment": [{"name": "PORT", "value": "8080"}],
+      "healthCheck": {
+        "command": ["CMD", "python", "deploy/healthcheck.py"],
+        "interval": 30,
+        "timeout": 5,
+        "retries": 3,
+        "startPeriod": 30
+      },
+      "stopTimeout": 30,
+      "logConfiguration": {
+        "logDriver": "awslogs",
+        "options": {
+          "awslogs-group": "REPLACE_LOG_GROUP",
+          "awslogs-region": "REPLACE_REGION",
+          "awslogs-stream-prefix": "ecs"
+        }
+      }
+    }
+  ]
+}

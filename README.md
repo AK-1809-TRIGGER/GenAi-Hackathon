@@ -30,6 +30,10 @@ python -m unittest discover -s tests -v
 
 The dashboard opens without generated files: it replays the dataset in memory, has a prefix slider to inspect how decisions evolve, a capacity slider to exercise eviction, exact per-belief history, filterable decisions and JSON export. No API key or network call is needed at runtime.
 
+## Container & cloud deployment
+
+A non-root Docker image and health check, an AWS ECS/Fargate task-definition template, and an authenticated GCP Cloud Run runbook are available. See [the deployment guide](deploy/README.md) for local verification, cloud commands, costs, privacy boundaries, and teardown. No live cloud deployment or production performance is claimed.
+
 ## Architecture
 
 ```mermaid

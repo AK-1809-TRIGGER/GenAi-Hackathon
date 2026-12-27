@@ -1,0 +1,17 @@
+# Strict allow-list: do not send history, local credentials, caches, or output to the build.
+**
+!Dockerfile
+!requirements.txt
+!memory_system.py
+!agents/
+!agents/*.py
+!data/
+!data/claims_1_1.jsonl
+!data/schema_1_1.json
+!ui/
+!ui/app.py
+!.streamlit/
+!.streamlit/config.toml
+!deploy/
+!deploy/start.py
+!deploy/healthcheck.py
