@@ -30,9 +30,20 @@ python -m unittest discover -s tests -v
 
 The dashboard opens without generated files: it replays the dataset in memory, has a prefix slider to inspect how decisions evolve, a capacity slider to exercise eviction, exact per-belief history, filterable decisions and JSON export. No API key or network call is needed at runtime.
 
+## Free Streamlit Community Cloud
+
+The read-only dashboard can be deployed directly from this public repository; no credentials, secrets, or paid API are needed by the app. In [Streamlit Community Cloud](https://share.streamlit.io/), choose a new app with these settings:
+
+- Repository: `AK-1809-TRIGGER/GenAi-Hackathon`
+- Branch: `main`
+- Main file path: `ui/app.py`
+- Python: 3.12 (recommended; also used by our container image)
+
+The root `requirements.txt` installs the pinned Streamlit version. The dashboard reads only the included 49-claim fixture and processes the selected replay prefix in memory. It accepts no user uploads and makes no external model calls. Once deployed, check that the default metrics show 49 processed claims and 12 stored beliefs, then reduce the capacity and replay prefix with the sidebar controls. The fixture contains deliberately conflicting or unverified examples; displayed scores are heuristic and do not establish truth. Community Cloud hosting is a demo, not production inference.
+
 ## Container & cloud deployment
 
-A non-root Docker image and health check, an AWS ECS/Fargate task-definition template, and an authenticated GCP Cloud Run runbook are available. See [the deployment guide](deploy/README.md) for local verification, cloud commands, costs, privacy boundaries, and teardown. No live cloud deployment or production performance is claimed.
+A non-root Docker image and health check, an AWS ECS/Fargate task-definition template, and an authenticated GCP Cloud Run runbook are available. See [the deployment guide](deploy/README.md) for local verification, cloud commands, costs, privacy boundaries, and teardown. The container/runbooks are deployment preparation; no production performance is claimed.
 
 ## Architecture
 
@@ -116,5 +127,5 @@ Regression tests cover deterministic replay and repeated output, preserved year,
 - The fixture supplies label, reliability, and structured subject/predicate/object; it is not live web data, and the system does not fact-check sources.
 - The four “agents” are ordinary deterministic Python functions. No LLM, embedding model, trained ML classifier, LangChain, or autonomous-agent framework is implemented. An LLM-assisted relation extractor could be a future experiment, not a current capability.
 - Exact matching trades recall for safety. Non-exclusive descriptions of one entity can be treated as competing values under the single-value policy; the system does not understand semantic entailment.
-- Confidence is not calibrated; separate source IDs are not guaranteed independent. The order of events matters. No multi-writer persistence, database, production deployment or external accuracy study is claimed.
+- Confidence is not calibrated; separate source IDs are not guaranteed independent. The order of events matters. No multi-writer persistence, database, production performance, or external accuracy study is claimed.
 - The project originally came from a hackathon. This maintenance revision is AI-assisted; inspect and explain the actual code before presenting it in an interview.

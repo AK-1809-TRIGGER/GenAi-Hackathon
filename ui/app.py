@@ -13,14 +13,17 @@ from memory_system import load_claims, replay_claims, summarize, belief_history
 
 st.set_page_config(page_title="Trust-aware memory", page_icon="🧠", layout="wide")
 st.title("Trust-aware memory")
-st.caption("A deterministic structured-claim replay • Source-score heuristics • Local demonstration")
-st.info("Scores are not calibrated probabilities or verified truths. The source labels, "
-        "reliability and claim triples are supplied by the benchmark dataset. No LLM is called.")
+st.caption("A deterministic structured-claim replay • Source-score heuristics • Read-only demonstration")
+st.info("Scores are not calibrated probabilities or verified truths. This included benchmark "
+        "contains deliberately conflicting and unverified examples, not current factual assertions. "
+        "Labels, reliability scores and claim triples are supplied by the fixture; no LLM is called.")
+st.caption("Public demo: uses only the included fixture. No uploads, credentials, external inference, "
+           "or application-side persistence. Replay and export are in-memory.")
 
 try:
     claims = load_claims()
-except (ValueError, OSError) as exc:
-    st.error(f"Input unavailable: {exc}")
+except (ValueError, OSError):
+    st.error("The included demonstration fixture could not be loaded. Please try again later.")
     st.stop()
 
 with st.sidebar:
