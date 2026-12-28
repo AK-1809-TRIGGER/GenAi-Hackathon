@@ -1,5 +1,7 @@
 # Trust-Aware Memory Intelligence
 
+**[Open live Streamlit demo](https://abhi-agent-memory.streamlit.app/)** · Replay the 49-claim fixture and inspect retained beliefs.
+
 ![Python](https://img.shields.io/badge/Python-3.10%2B-3776AB?logo=python&logoColor=white)
 ![Streamlit](https://img.shields.io/badge/Streamlit-dashboard-FF4B4B?logo=streamlit&logoColor=white)
 ![Tests](https://img.shields.io/badge/tests-unittest-2C8EBB)
