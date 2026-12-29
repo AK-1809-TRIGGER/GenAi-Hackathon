@@ -130,4 +130,4 @@ Regression tests cover deterministic replay and repeated output, preserved year,
 - The four “agents” are ordinary deterministic Python functions. No LLM, embedding model, trained ML classifier, LangChain, or autonomous-agent framework is implemented. An LLM-assisted relation extractor could be a future experiment, not a current capability.
 - Exact matching trades recall for safety. Non-exclusive descriptions of one entity can be treated as competing values under the single-value policy; the system does not understand semantic entailment.
 - Confidence is not calibrated; separate source IDs are not guaranteed independent. The order of events matters. No multi-writer persistence, database, production performance, or external accuracy study is claimed.
-- The project originally came from a hackathon. This maintenance revision is AI-assisted; inspect and explain the actual code before presenting it in an interview.
+- Originally a hackathon project; later maintenance includes AI-assisted development. The code and regression tests document the current implementation.
